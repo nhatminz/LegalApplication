@@ -33,7 +33,8 @@ export MODE="${MODE:-full}"  # full | judge-only | validate-only
 unset STATISTIC_SEED_JSONL
 export GENERATION_JSONL="${GENERATION_JSONL:-}"
 export RESUME="${RESUME:-0}"
-# Rubric evaluation đọc dataset final ở chế độ chỉ đọc.
+# MODE=full và judge-only dùng IMRS cho rubric v4. Dataset được đọc ở chế độ chỉ đọc.
+# Đặt INPUT_JSONL để chọn rule_application_audited.jsonl hoặc một file rubric khác.
 
 # MODEL JUDGE: chấm bài làm của generator, mặc định DeepSeek với effort xhigh.
 export JUDGE_BASE_URL="${JUDGE_BASE_URL:-http://172.29.62.173:8000/v1}"

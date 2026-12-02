@@ -1,6 +1,10 @@
 # Legal Application Benchmark
 
-Pipeline mặc định đánh giá Rule Application theo rubric riêng của từng issue. Chạy `scripts/generate_rubrics.sh` để sinh rubric và ghi ngay từng mẫu thành công vào dataset Application và gold Issue Spotting đồng bộ. Sau đó dùng `scripts/run_application.sh` để kiểm tra dataset, sinh câu trả lời và chấm từng criterion. Python báo Application Score và Outcome Accuracy độc lập.
+Pipeline mặc định đánh giá Rule Application theo rubric riêng của từng issue. Chạy `scripts/generate_rubrics.sh` để sinh rubric và ghi ngay từng mẫu thành công vào dataset Application và gold Issue Spotting đồng bộ. Dùng `scripts/run_application.sh` với `INPUT_JSONL` trỏ tới `rule_application_audited.jsonl` để đánh giá dataset rubric v4 đã audit.
+
+Rubric v4 dùng **Issue-Macro Rubric Score (IMRS)**. Python chia tổng điểm tiêu chí của từng issue cho hai lần số tiêu chí, lấy trung bình các issue trong từng case rồi lấy trung bình các case. `application_score_10` bằng `10 × application_score`. Khi còn issue hoặc case chưa chấm đủ, điểm tổng hợp là `null`. `score_scope` cho biết run chấm toàn bộ dataset hay một tập con đã chọn.
+
+Application Judge nhận toàn bộ `expected_answer` và rubric để đối chiếu. Model được đánh giá nhận facts, issues và rules. Điểm tiêu chí 1 hoặc 2 cần ít nhất một đoạn trích liên tục từ chính bài model. Python xác minh đoạn trích sau chuẩn hóa NFC và khoảng trắng. Judge đánh giá đoạn trích có hỗ trợ điểm về mặt pháp lý hay không.
 
 Các lệnh chạy thử 10 mẫu, chạy 600 mẫu trên B200, judge-only và resume nằm ở đầu [HUONG_DAN_CHAY.md](HUONG_DAN_CHAY.md).
 

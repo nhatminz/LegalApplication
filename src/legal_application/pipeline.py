@@ -13,7 +13,7 @@ from .config import Config
 from .data import DatasetError, Sample, canonical_hash, read_dataset, strict_json
 from .input_cleanup import clean_input
 from .prompts import generator_messages, judge_messages, rubric_generator_messages, rubric_judge_messages
-from .scoring import LABEL_SCHEMA, RUBRIC_JUDGE_SCHEMA, LabelError, score_labels, score_rubric_labels
+from .scoring import IMRS_METRIC, LABEL_SCHEMA, LabelError, rubric_judge_schema, score_labels, score_rubric_labels
 from .rubrics import rubric_sample
 from .rubric_taxonomy import canonical_category
 from .storage import RunStore, file_hash, implementation_hash, now, read_jsonl
@@ -80,7 +80,8 @@ async def bounded_map(items: list, concurrency: int, process, on_done=None) -> N
 async def judge_sample(config: Config, sample: Sample, generation: dict, client: APIClient) -> dict:
     repair, calls, validation_errors = None, [], []
     rubric = config.evaluation_profile == "rubric"
-    schema = RUBRIC_JUDGE_SCHEMA if rubric else LABEL_SCHEMA
+    schema = rubric_judge_schema(sample) if rubric else LABEL_SCHEMA
+    metric = {"evaluation_metric": IMRS_METRIC} if rubric and sample.raw["rubrics"]["version"] == 4 else {}
     messages = rubric_judge_messages if rubric else judge_messages
     for attempt in range(config.judge_json_retries + 1):
         try:
@@ -92,7 +93,7 @@ async def judge_sample(config: Config, sample: Sample, generation: dict, client:
             except ValueError:
                 raise LabelError("response is not a strict JSON object") from None
             components = (score_rubric_labels(labels, sample, generation["raw_response"]) if rubric else score_labels(labels, sample))
-            return {**labels, **sample.identity(), "score_components": components,
+            return {**labels, **sample.identity(), **metric, "score_components": components,
                     "generator_model": generation["model"], "judge_model": config.judge_model,
                     "generation_sha256": generation["generation_sha256"],
                     "raw_judge_response": completion.content,
@@ -127,6 +128,7 @@ class Pipeline:
                          for role in ["generation", "evaluation"]}
         self.preexisting_evaluations = 0
         self.input_cleanup = {}
+        self.imrs = False
 
     def failure(self, store: RunStore, sample: Sample, stage: str, exc: Exception) -> None:
         record = {**sample.identity(), "stage": stage, "error_type": type(exc).__name__, "error": str(exc),
@@ -144,20 +146,26 @@ class Pipeline:
             results = [evaluations[name] for name in sorted(names & evaluations.keys())]
             components = [row["score_components"] for row in results]
             application = [row["application_score"] for row in components if row["application_score"] is not None]
-            outcomes = [row["outcome_accuracy"] for row in components if row["outcome_accuracy"] is not None]
             issue_results = [issue for row in components for issue in row["issues"]]
-            return {
+            complete = bool(names) and len(application) == len(names)
+            score = mean(application) if application and (not self.imrs or (complete and status == "completed")) else None
+            result = {
                 "selected": len(names), "completed": len(results), "failed": len(names & failed_docs), "invalid": 0,
                 "needs_review": sum(row["needs_review"] for row in results),
-                "issue_review_count": sum(issue["evaluation_status"] != "scored" or issue["outcome_accuracy"] is None
+                "issue_review_count": sum(issue["evaluation_status"] != "scored" or
+                                          (not self.imrs and issue["outcome_accuracy"] is None)
                                           for issue in issue_results),
                 "unscorable_issues": sum(issue["application_score"] is None for issue in issue_results),
                 "unscorable_samples": len(components) - len(application),
-                "application_scored_samples": len(application), "outcome_scored_samples": len(outcomes),
-                "application_score": mean(application) if application else None,
-                "application_score_10": 10 * mean(application) if application else None,
-                "outcome_accuracy": mean(outcomes) if outcomes else None,
+                "application_scored_samples": len(application),
+                "application_score": score, "application_score_10": 10 * score if score is not None else None,
             }
+            if self.imrs:
+                result["score_complete"] = score is not None
+            else:
+                outcomes = [row["outcome_accuracy"] for row in components if row["outcome_accuracy"] is not None]
+                result.update(outcome_scored_samples=len(outcomes), outcome_accuracy=mean(outcomes) if outcomes else None)
+            return result
 
         def stage(name, rows, failures):
             return {"completed": len(rows), "failed": len(failures), "pending": selected - len(rows) - len(failures),
@@ -167,6 +175,9 @@ class Pipeline:
         for sample in dataset.samples:
             by_category.setdefault(canonical_category(sample.raw["category"]), []).append(sample)
         overall = metrics(dataset.samples)
+        metric = ({"evaluation_metric": IMRS_METRIC, "score_complete": overall["score_complete"],
+                   "score_scope": "full_dataset" if selected == dataset.input_count else "selection"}
+                  if self.imrs else {"outcome_accuracy": overall["outcome_accuracy"]})
         return {
             "run_id": self.config.run_id, "status": status, "updated_at": now(), "evaluation_profile": "rubric",
             "counts": {"input": dataset.input_count, "input_valid": dataset.valid_count, "selected": selected,
@@ -175,7 +186,7 @@ class Pipeline:
                        "scored": overall["application_scored_samples"], "needs_review": overall["needs_review"],
                        "invalid": 0, "unscorable": overall["unscorable_samples"]},
             "application_score": overall["application_score"], "application_score_10": overall["application_score_10"],
-            "outcome_accuracy": overall["outcome_accuracy"],
+            **metric,
             "metrics": overall, "by_category": {category: metrics(samples) for category, samples in by_category.items()},
             "generation": stage("generation", self.generations, generation_failures),
             "evaluation": stage("evaluation", evaluations, evaluation_failures),
@@ -303,26 +314,30 @@ class Pipeline:
         try:
             if rubric:
                 manifest_present = rubric_manifest.is_file()
-                uses_v2 = False
+                rubric_versions = set()
 
                 def parse_rubric(row, index):
-                    nonlocal uses_v2
                     sample = rubric_sample(row, index)
-                    if row["rubrics"]["version"] == 2:
-                        uses_v2 = True
-                        if not manifest_present:
-                            raise ValueError("Verified version 2 rubric dataset requires its publication manifest")
+                    version = row["rubrics"]["version"]
+                    if version == 2 and not manifest_present:
+                        raise ValueError("Verified version 2 rubric dataset requires its publication manifest")
+                    rubric_versions.add(version)
                     return sample
 
                 dataset = read_dataset(config.input_jsonl, config.limit, parser=parse_rubric)
                 if config.expected_count is not None and dataset.input_count != config.expected_count:
                     raise ValueError(f"EXPECTED_COUNT={config.expected_count}, found {dataset.input_count} dataset rows")
+                if 4 in rubric_versions and len(rubric_versions) > 1:
+                    raise ValueError("Use separate datasets for rubric v4 IMRS and historical rubric versions")
+                self.imrs = 4 in rubric_versions
+                if self.imrs:
+                    snapshot["evaluation_metric"] = IMRS_METRIC
                 snapshot["input_sha256"] = dataset.sha256
                 if manifest_present:
                     manifest = strict_json(rubric_manifest.read_text(encoding="utf-8"))
                     if (not isinstance(manifest, dict) or manifest.get("kind") != "rule_application_rubrics"
                             or manifest.get("complete") is not True or manifest.get("sample_count") != dataset.input_count
-                            or (uses_v2 and manifest.get("rubric_protocol") != 2)
+                            or (2 in rubric_versions and manifest.get("rubric_protocol") != 2)
                             or not isinstance(manifest.get("application"), dict)
                             or manifest["application"].get("sha256") != dataset.sha256):
                         raise ValueError("Rubric dataset does not match its publication manifest")
@@ -373,7 +388,9 @@ class Pipeline:
             for key, value in samples[doc].identity().items():
                 if record.get(key) != value:
                     raise ValueError(f"Evaluation identity mismatch: {doc}, {key}")
-            schema = RUBRIC_JUDGE_SCHEMA if rubric else LABEL_SCHEMA
+            if self.imrs and record.get("evaluation_metric") != IMRS_METRIC:
+                raise ValueError(f"Stored evaluation uses a different metric: {doc}; use a new RUN_ID")
+            schema = rubric_judge_schema(samples[doc]) if rubric else LABEL_SCHEMA
             labels = {key: record.get(key) for key in schema["properties"]}
             components = (score_rubric_labels(labels, samples[doc], self.generations[doc]["raw_response"])
                           if rubric else score_labels(labels, samples[doc]))
@@ -505,6 +522,9 @@ class Pipeline:
                 summary["status"] = "completed_with_review"
             store.summary(summary)
             log.info("Run finished status=%s counts=%s", summary["status"], summary["counts"])
+            if self.imrs:
+                log.info("IMRS scope=%s complete=%s application_score=%s", summary["score_scope"],
+                         summary["score_complete"], summary["application_score"])
             return summary
         except BaseException as exc:
             summary = self.summary(dataset, "interrupted" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)) else "failed")

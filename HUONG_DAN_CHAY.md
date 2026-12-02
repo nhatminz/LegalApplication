@@ -57,23 +57,28 @@ Khi input hợp lệ, kết quả có `status=input_validated` và `counts.valid
 
 ### Chạy đánh giá
 
-`GENERATOR_BASE_URL` và `GENERATOR_MODEL` phải khớp endpoint và served model bạn muốn đánh giá. Judge có các biến `JUDGE_BASE_URL`, `JUDGE_MODEL`, `JUDGE_API_KEY`, `JUDGE_THINKING_MODE` và `JUDGE_RESPONSE_FORMAT` riêng. Script mặc định chọn batch 100 mẫu và cho phép tối đa 100 request đồng thời ở từng giai đoạn. Ví dụ với Qwen3-4B đã host ở port 8001:
+`GENERATOR_BASE_URL` và `GENERATOR_MODEL` phải khớp endpoint và served model bạn muốn đánh giá. Judge có các biến `JUDGE_BASE_URL`, `JUDGE_MODEL`, `JUDGE_API_KEY`, `JUDGE_THINKING_MODE` và `JUDGE_RESPONSE_FORMAT` riêng. Script mặc định chọn batch 100 mẫu và cho phép tối đa 100 request đồng thời ở từng giai đoạn. Ví dụ đánh giá file đã audit với Qwen3-4B đã host ở port 8001. Chỉnh `INPUT_JSONL` nếu bạn lưu dataset ở thư mục khác.
 
 ```bash
+export PROJECT_ROOT=/workspace/storage-shared/nlp/users/minhpn19/LegalApplication
+export OUTPUT_DIR="$PROJECT_ROOT/outputs"
+export INPUT_JSONL="$PROJECT_ROOT/input/final/rule_application_audited.jsonl"
+export IMRS_RUN_ID="evaluate-qwen3-4b-imrs-$(date +%Y%m%d-%H%M%S)"
+cd "$PROJECT_ROOT"
+
 GENERATOR_BASE_URL=http://127.0.0.1:8001/v1 GENERATOR_MODEL=Qwen/Qwen3-4B \
   JUDGE_BASE_URL=http://172.29.116.48:8000/v1 JUDGE_MODEL=DeepSeek-V4.1-Flash-1017 \
-  EVALUATION_PROFILE=rubric MODE=full EXPECTED_COUNT=600 LIMIT=all \
-  INPUT_JSONL="$FINAL_APPLICATION_JSONL" RUN_ID=evaluate-qwen3-4b-rubric-v1 \
+  EVALUATION_PROFILE=rubric MODE=full LIMIT=all \
+  RUN_ID="$IMRS_RUN_ID" \
   RESUME=0 bash scripts/run_application.sh
 ```
 
-Chấm lại cùng câu trả lời bằng Judge khác trong một run riêng:
+Chấm lại câu trả lời đã lưu bằng Judge khác trong một run riêng. Dùng cùng file input gốc để đối chiếu định danh mẫu.
 
 ```bash
-EVALUATION_PROFILE=rubric MODE=judge-only EXPECTED_COUNT=600 LIMIT=all \
-  INPUT_JSONL="$FINAL_APPLICATION_JSONL" \
-  GENERATION_JSONL="$OUTPUT_DIR/evaluate-qwen3-4b-rubric-v1/generations.jsonl" \
-  RUN_ID=rejudge-rubric-v1 RESUME=0 bash scripts/run_application.sh
+EVALUATION_PROFILE=rubric MODE=judge-only LIMIT=all \
+  GENERATION_JSONL="$OUTPUT_DIR/$IMRS_RUN_ID/generations.jsonl" \
+  RUN_ID="rejudge-${IMRS_RUN_ID}" RESUME=0 bash scripts/run_application.sh
 ```
 
 ### Tiếp tục run và đọc báo cáo
@@ -83,10 +88,10 @@ Dùng đúng run ID trong `OUTPUT_DIR`. Helper khôi phục cấu hình đã lư
 ```bash
 bash scripts/resume_rubric_run.sh "$RUBRIC_RUN_ID"
 # Hoặc tiếp tục run đánh giá
-bash scripts/resume_rubric_run.sh evaluate-qwen3-4b-rubric-v1
+bash scripts/resume_rubric_run.sh "$IMRS_RUN_ID"
 ```
 
-`config.json` cố định code, input, endpoint, model, thinking, lịch batch, giới hạn và các cài đặt của run. Sau khi đổi code hoặc rubric, dùng run ID mới. Các run statistic trước refactor cần bản code tương ứng hoặc nhập lại kết quả hợp lệ qua `retry_statistic.sh`.
+`config.json` cố định code, input, endpoint, model, thinking, lịch batch, giới hạn và các cài đặt của run. Sau khi đổi code hoặc rubric, dùng run ID mới. Run IMRS chỉ resume được từ checkpoint IMRS. Có thể dùng `judge-only` với `generations.jsonl` cũ khớp input để chấm mới. Các run statistic trước refactor cần bản code tương ứng hoặc nhập lại kết quả hợp lệ qua `retry_statistic.sh`.
 
 Resume giữ các mẫu đã lưu và chạy tiếp các mẫu thiếu hoặc từng lỗi. Hai file final có cùng thứ tự hoàn thành. Nếu một lần ngắt để lại dòng ghi dở, resume khôi phục dữ liệu từ checkpoint `rubric_records.jsonl`. Nếu ngắt giữa các vòng QA, resume đọc trạng thái từng bước trong `.rubric_progress/` để tiếp tục. Hãy sửa rubric thủ công sau khi run hoàn tất.
 
@@ -108,7 +113,13 @@ Mặc định lệnh trên dùng hai file mới trong `$OUTPUT_DIR/rubric-retry-
 | `rubric_warnings.jsonl` | Lỗi kiểm tra category, category chưa đủ căn cứ để đổi và các ghi chú rubric, gồm issue thiếu căn cứ tham chiếu. |
 | `errors.jsonl` | Các lỗi API hoặc cấu trúc sau khi hết lượt retry. `metadata.validation_errors` mô tả lỗi cấu trúc theo lần thử. |
 
-Trong run đánh giá, `generations.jsonl` lưu câu trả lời và `evaluations.jsonl` lưu kết quả chấm. Judge chấm từng tiêu chí theo nội dung pháp lý. Application Score lấy trung bình các tiêu chí trong issue, các issue trong sample rồi các sample trong run. Outcome Accuracy chỉ dùng những issue có `reference_verdict`. Rubric v4 đặt `criteria` trực tiếp trong issue. Issue có `criteria=[]` được bỏ qua khi tính Application Score. File App rubric v3 và v4 dùng trực tiếp với `run_application.sh`. File rubric v2 đã xuất trước đây vẫn cần manifest đi kèm.
+Trong run đánh giá, `generations.jsonl` lưu bài model. `evaluations.jsonl` lưu điểm từng tiêu chí, evidence, giải thích và điểm từng issue. Với v4, Judge dùng toàn bộ `expected_answer` và rubric để kiểm tra căn cứ của các tiêu chí đã định nghĩa. `reference_verdict` chỉ dùng để tham chiếu. Issue có `reference_verdict=null` vẫn được chấm nếu tiêu chí hợp lệ.
+
+Với điểm 1 hoặc 2, Judge trích đoạn liên tục hỗ trợ điểm từ bài model. Python đối chiếu đoạn trích sau chuẩn hóa NFC và khoảng trắng. Evidence lỗi được gửi lại cho Judge qua cấu hình `JUDGE_JSON_RETRIES`. Khi hết lượt thử, lỗi được ghi vào `errors.jsonl`. Issue thiếu tiêu chí hoặc có tham chiếu không đủ để chấm được ghi lại để kiểm tra.
+
+Python tính IMRS theo thứ tự **trung bình điểm chuẩn hóa của các tiêu chí trong issue → trung bình issue trong case → trung bình case trong dataset**. Khi còn case chưa hoàn thành hoặc có issue chưa chấm, `summary.json` báo `score_complete=false` và `application_score=null`. Tập con chọn bằng `LIMIT` có `score_scope=selection`. Để lấy điểm toàn bộ dataset, dùng `LIMIT=all` và kiểm tra `score_scope=full_dataset` cùng `score_complete=true`.
+
+Dataset rubric v1–v3 dùng cách chấm cũ. Chạy rubric v4 trên file riêng. File rubric v2 đã xuất trước đây vẫn cần manifest đi kèm.
 
 ## Hướng dẫn chuẩn bị dữ liệu và đánh giá legacy
 

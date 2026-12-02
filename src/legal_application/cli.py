@@ -22,7 +22,8 @@ def main() -> int:
         with logging_redirect_tqdm():
             runner = {"statistic": StatisticPipeline, "build-rubrics": RubricPipeline}.get(config.mode, Pipeline)(config)
             summary = asyncio.run(runner.run())
-        metrics = {key: summary[key] for key in ["application_score", "application_score_10", "outcome_accuracy",
+        metrics = {key: summary[key] for key in ["evaluation_metric", "score_scope", "score_complete",
+                                                  "application_score", "application_score_10", "outcome_accuracy",
                                                   "mean_score", "published"] if key in summary}
         print(json.dumps({"run_dir": str(config.run_dir), "status": summary["status"], "counts": summary["counts"],
                           **metrics}, ensure_ascii=False))

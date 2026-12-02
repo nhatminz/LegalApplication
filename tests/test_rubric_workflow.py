@@ -326,7 +326,7 @@ def test_unknown_raw_category_retains_line_report(config_factory):
     assert errors[0]["category"] == "Unknown"
 
 
-def test_new_schema_eval_no_leak_and_issue_macro_average(config_factory):
+def test_incomplete_rubric_keeps_issue_scores_but_withholds_case_and_benchmark(config_factory):
     config = settings(config_factory, [raw_record(n=3)])
 
     def generate_rubric(request):
@@ -360,28 +360,33 @@ def test_new_schema_eval_no_leak_and_issue_macro_average(config_factory):
     def judge(request):
         _, payload = request_payload(request)
         assert payload["rubrics"] == app["rubrics"]
-        assert payload["evaluated_model_response"] == candidate
+        assert payload["model_answer"] == candidate
+        assert payload["expected_answer"] == app["expected_answer"]
         plan = payload["evaluation_plan"]
-        assert not plan["needs_review"]
+        assert plan["needs_review"]
         assert "reference_reasoning" in payload["rubrics"]["issues"][0]["criteria"][0]
         results = [
             {"issue_index": i, "evaluation_status": issue["evaluation_status"],
              "criterion_scores": [{"criterion_id": criterion_id, "score": score,
-                                   "evidence_from_model_answer": [], "explanation": "Đối chiếu nội dung."}
-                                  for criterion_id, score in zip(issue["criterion_ids"], scores)],
-             "outcome_correct": True if issue["outcome_scorable"] else None, "outcome_explanation": "Đánh giá riêng."}
+                                   "evidence_from_model_answer": [candidate] if score else [],
+                                   "explanation": "Đối chiếu căn cứ B thừa nhận nợ."}
+                                  for criterion_id, score in zip(issue["criterion_ids"], scores)]}
             for i, (issue, scores) in enumerate(zip(plan["issues"], [[2, 1], [0], []]), 1)]
         labels = {"doc_name": app["doc_name"], "category": app["category"], "issues_evaluation": results,
-                  "needs_review": False, "evaluation_status": "completed"}
+                  "needs_review": True, "evaluation_status": "needs_review"}
         labels_sent.append(labels)
         return response(labels)
 
     eval_config = replace(config, input_jsonl=config.final_application_jsonl, mode="full", run_id="eval")
     result = asyncio.run(Pipeline(eval_config, generator_transport=httpx.MockTransport(gen),
                                   judge_transport=httpx.MockTransport(judge)).run())
-    assert result["application_score"] == 0.375
-    assert result["outcome_accuracy"] == 1
+    assert result["application_score"] is result["application_score_10"] is None
+    assert result["status"] == "completed_with_review" and result["score_complete"] is False
     assert result["metrics"]["unscorable_issues"] == 1
+    evaluation, = read_jsonl(eval_config.run_dir / "evaluations.jsonl")
+    assert [issue["application_score"] for issue in evaluation["score_components"]["issues"]] == [0.75, 0, None]
+    assert evaluation["score_components"]["application_score"] is None
+    assert "outcome_accuracy" not in result
     labels_sent[0]["issues_evaluation"][1]["criterion_scores"][0]["criterion_id"] = "invented"
     with pytest.raises(LabelError, match="eligible criterion"):
         score_rubric_labels(labels_sent[0], rubric_sample(app, 0), candidate)

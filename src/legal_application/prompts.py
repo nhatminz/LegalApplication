@@ -55,10 +55,13 @@ def rubric_judge_messages(sample: Sample, response: str, schema: dict, repair: s
     from .scoring import evaluation_plan
 
     raw = sample.raw
+    imrs = raw["rubrics"]["version"] == 4
     payload = {"doc_name": sample.doc_name, "category": raw["category"], **raw["input"],
-               "rubrics": raw["rubrics"], "evaluated_model_response": response,
+               "expected_answer": raw["expected_answer"], "rubrics": raw["rubrics"],
+               ("model_answer" if imrs else "evaluated_model_response"): response,
                "evaluation_plan": evaluation_plan(sample)}
-    system = prompt_text("judge_system") + "\nJSON SCHEMA:\n" + json.dumps(schema, ensure_ascii=False)
+    prompt = "judge_system" if imrs else "historical_rubric_judge_system"
+    system = prompt_text(prompt) + "\nJSON SCHEMA:\n" + json.dumps(schema, ensure_ascii=False)
     if repair:
         system += "\nSửa lỗi validation sau và trả lại JSON đầy đủ: " + repair
     return [{"role": "system", "content": system},
