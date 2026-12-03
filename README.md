@@ -2,11 +2,19 @@
 
 Pipeline mặc định đánh giá Rule Application theo rubric riêng của từng issue. Chạy `scripts/generate_rubrics.sh` để sinh rubric và ghi ngay từng mẫu thành công vào dataset Application và gold Issue Spotting đồng bộ. Dùng `scripts/run_application.sh` với `INPUT_JSONL` trỏ tới `rule_application_audited.jsonl` để đánh giá dataset rubric v4 đã audit.
 
-Rubric v4 dùng **Issue-Macro Rubric Score (IMRS)**. Python chia tổng điểm tiêu chí của từng issue cho hai lần số tiêu chí, lấy trung bình các issue trong từng case rồi lấy trung bình các case. `application_score_10` bằng `10 × application_score`. Khi còn issue hoặc case chưa chấm đủ, điểm tổng hợp là `null`. `score_scope` cho biết run chấm toàn bộ dataset hay một tập con đã chọn.
+Rubric v4 dùng **Issue-Macro Rubric Score (IMRS)**. Python chia tổng điểm tiêu chí của từng issue cho hai lần số tiêu chí, lấy trung bình các issue trong từng case rồi lấy trung bình các case có điểm đầy đủ. `application_score` được báo cả khi run còn mẫu chờ, lỗi hoặc cần review. Giá trị này là `null` khi chưa có case nào đủ điểm. `application_score_10` bằng `10 × application_score`.
+
+`score_denominator` là số case có điểm đầy đủ. `score_coverage` là tỷ lệ số case đó trên số mẫu được chọn. `score_complete` là `true` khi đã chọn ít nhất một mẫu và mọi mẫu được chọn đều có điểm. Các trường này áp dụng cho cả toàn run và từng category. `score_scope=selection` đánh dấu tập con được chọn qua `LIMIT`.
 
 Application Judge nhận toàn bộ `expected_answer` và rubric để đối chiếu. Model được đánh giá nhận facts, issues và rules. Điểm tiêu chí 1 hoặc 2 cần ít nhất một đoạn trích liên tục từ chính bài model. Python xác minh đoạn trích sau chuẩn hóa NFC và khoảng trắng. Judge đánh giá đoạn trích có hỗ trợ điểm về mặt pháp lý hay không.
 
 Các lệnh chạy thử 10 mẫu, chạy 600 mẫu trên B200, judge-only và resume nằm ở đầu [HUONG_DAN_CHAY.md](HUONG_DAN_CHAY.md).
+
+Tính lại `summary.json` của run IMRS đã dừng hoặc hoàn tất từ dataset gốc và các journal đã lưu. Lệnh ghi báo cáo và log mà không gọi API.
+
+```bash
+bash scripts/resume_rubric_run.sh "$IMRS_RUN_ID" --summary-only
+```
 
 Các mục lịch sử dưới đây dùng `EVALUATION_PROFILE=legacy` khi gọi `run_application.sh` với dataset bản án gốc hoặc đọc điểm LEGIT. Các script `statistic.sh`, `filter_full.sh` và `create_task_inputs.sh` vẫn phục vụ bước chuẩn bị dữ liệu.
 

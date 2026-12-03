@@ -117,7 +117,15 @@ Trong run đánh giá, `generations.jsonl` lưu bài model. `evaluations.jsonl` 
 
 Với điểm 1 hoặc 2, Judge trích đoạn liên tục hỗ trợ điểm từ bài model. Python đối chiếu đoạn trích sau chuẩn hóa NFC và khoảng trắng. Evidence lỗi được gửi lại cho Judge qua cấu hình `JUDGE_JSON_RETRIES`. Khi hết lượt thử, lỗi được ghi vào `errors.jsonl`. Issue thiếu tiêu chí hoặc có tham chiếu không đủ để chấm được ghi lại để kiểm tra.
 
-Python tính IMRS theo thứ tự **trung bình điểm chuẩn hóa của các tiêu chí trong issue → trung bình issue trong case → trung bình case trong dataset**. Khi còn case chưa hoàn thành hoặc có issue chưa chấm, `summary.json` báo `score_complete=false` và `application_score=null`. Tập con chọn bằng `LIMIT` có `score_scope=selection`. Để lấy điểm toàn bộ dataset, dùng `LIMIT=all` và kiểm tra `score_scope=full_dataset` cùng `score_complete=true`.
+Python tính IMRS theo thứ tự **trung bình điểm chuẩn hóa của các tiêu chí trong issue → trung bình issue trong case → trung bình các case đủ điểm**. Case thiếu điểm ở bất kỳ issue nào được loại khỏi trung bình. `application_score` là `null` khi chưa có case nào đủ điểm. `score_denominator` đếm các case đủ điểm. `score_coverage` là tỷ lệ trên số mẫu đã chọn và là `null` nếu tập đã chọn rỗng. `score_complete=true` khi tập đã chọn có ít nhất một mẫu và tất cả đều đủ điểm. Các trường này cũng có trong kết quả từng category.
+
+Trong lúc chạy, `summary.json` và log được cập nhật sau mỗi batch. Dùng `LIMIT=all` và kiểm tra `score_scope=full_dataset` cùng `score_complete=true` để xác nhận đã có điểm cho toàn bộ dataset. Tập con chọn bằng `LIMIT` có `score_scope=selection`.
+
+Tính lại `summary.json` của run IMRS đã dừng hoặc hoàn tất bằng lệnh sau. Lệnh dùng dataset gốc, cấu hình và các journal đã lưu trong run, gồm `evaluations.jsonl`, rồi in điểm và độ phủ ra terminal. Lệnh tính lại báo cáo hỗ trợ checkpoint IMRS từ trước thay đổi aggregation.
+
+```bash
+bash scripts/resume_rubric_run.sh "$IMRS_RUN_ID" --summary-only
+```
 
 Dataset rubric v1–v3 dùng cách chấm cũ. Chạy rubric v4 trên file riêng. File rubric v2 đã xuất trước đây vẫn cần manifest đi kèm.
 

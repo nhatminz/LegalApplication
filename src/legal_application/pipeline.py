@@ -118,9 +118,10 @@ async def judge_sample(config: Config, sample: Sample, generation: dict, client:
 class Pipeline:
     allowed_modes = {"full", "judge-only", "validate-only"}
 
-    def __init__(self, config: Config, *, generator_transport=None, judge_transport=None):
+    def __init__(self, config: Config, *, generator_transport=None, judge_transport=None, summary_only: bool = False):
         self.config = config
         self.generator_transport, self.judge_transport = generator_transport, judge_transport
+        self.summary_only = summary_only
         self.generations, self.evaluations = {}, {}
         self.errors = []
         self.invocation_id = uuid4().hex
@@ -147,8 +148,7 @@ class Pipeline:
             components = [row["score_components"] for row in results]
             application = [row["application_score"] for row in components if row["application_score"] is not None]
             issue_results = [issue for row in components for issue in row["issues"]]
-            complete = bool(names) and len(application) == len(names)
-            score = mean(application) if application and (not self.imrs or (complete and status == "completed")) else None
+            score = mean(application) if application else None
             result = {
                 "selected": len(names), "completed": len(results), "failed": len(names & failed_docs), "invalid": 0,
                 "needs_review": sum(row["needs_review"] for row in results),
@@ -161,7 +161,9 @@ class Pipeline:
                 "application_score": score, "application_score_10": 10 * score if score is not None else None,
             }
             if self.imrs:
-                result["score_complete"] = score is not None
+                result.update(score_denominator=len(application),
+                              score_coverage=len(application) / len(names) if names else None,
+                              score_complete=bool(names) and len(application) == len(names))
             else:
                 outcomes = [row["outcome_accuracy"] for row in components if row["outcome_accuracy"] is not None]
                 result.update(outcome_scored_samples=len(outcomes), outcome_accuracy=mean(outcomes) if outcomes else None)
@@ -176,6 +178,7 @@ class Pipeline:
             by_category.setdefault(canonical_category(sample.raw["category"]), []).append(sample)
         overall = metrics(dataset.samples)
         metric = ({"evaluation_metric": IMRS_METRIC, "score_complete": overall["score_complete"],
+                   "score_denominator": overall["score_denominator"], "score_coverage": overall["score_coverage"],
                    "score_scope": "full_dataset" if selected == dataset.input_count else "selection"}
                   if self.imrs else {"outcome_accuracy": overall["outcome_accuracy"]})
         return {
@@ -247,11 +250,25 @@ class Pipeline:
                 "invocation_id": self.invocation_id, "models": {"generator": sorted({r["model"] for r in self.generations.values()}),
                                                                "judge": self.config.judge_model}}
 
+    def save_summary(self, store: RunStore, summary: dict) -> None:
+        store.summary(summary)
+        if self.imrs:
+            scopes = [(summary["score_scope"], summary["metrics"])]
+            scopes.extend((f"category/{name}", result) for name, result in summary["by_category"].items())
+            for scope, result in scopes:
+                log.info("IMRS status=%s scope=%s application_score=%s application_score_10=%s "
+                         "score_denominator=%d score_coverage=%s score_complete=%s scored=%d failed=%d needs_review=%d",
+                         summary["status"], scope, result["application_score"], result["application_score_10"],
+                         result["score_denominator"], result["score_coverage"], result["score_complete"],
+                         result["application_scored_samples"], result["failed"], result["needs_review"])
+
     async def run(self) -> dict:
         config = self.config
         config.validate()
         if config.mode not in self.allowed_modes:
             raise ValueError(f"Unsupported mode {config.mode} for {type(self).__name__}")
+        if self.summary_only and (not config.resume or config.evaluation_profile != "rubric"):
+            raise ValueError("Summary rebuild requires an existing rubric v4 IMRS evaluation run")
         with RunStore(config) as store:
             handler = logging.FileHandler(store.path / "run.log", encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
@@ -281,11 +298,22 @@ class Pipeline:
         generator_thinking = resolve_thinking(config.generator_thinking_mode)
         judge_thinking = resolve_thinking(config.judge_thinking_mode)
         rubric = config.evaluation_profile == "rubric"
+        saved_config = None
+        if self.summary_only:
+            saved_config = strict_json((store.path / "config.json").read_text(encoding="utf-8"))
+            if not isinstance(saved_config, dict) or saved_config.get("evaluation_metric") != IMRS_METRIC:
+                raise ValueError("Summary rebuild requires an existing rubric v4 IMRS evaluation run")
+            # Read the local journals without requiring the executing code or original import source.
+            implementation = saved_config.get("implementation_sha256")
+            source_hash = saved_config.get("generation_source_sha256")
+        else:
+            implementation = implementation_hash()
+            source_hash = file_hash(config.generation_jsonl) if config.generation_jsonl else None
         full_manifest = verify_full_manifest(config.input_jsonl) if not rubric else None
         rubric_manifest = config.input_jsonl.with_name(config.input_jsonl.name + ".manifest.json")
-        snapshot = {**config.snapshot(), "artifact_version": 1, "implementation_sha256": implementation_hash(),
+        snapshot = {**config.snapshot(), "artifact_version": 1, "implementation_sha256": implementation,
                     "full_input_manifest_sha256": file_hash(config.input_jsonl.with_name(config.input_jsonl.name + ".manifest.json")) if full_manifest else None,
-                    "generation_source_sha256": file_hash(config.generation_jsonl) if config.generation_jsonl else None,
+                    "generation_source_sha256": source_hash,
                     "generator_thinking": generator_thinking, "judge_thinking": judge_thinking,
                     "judge_reasoning_effort": judge_thinking["effort"],
                     "judge_reasoning_parameters": judge_thinking["parameters"].get("chat_template_kwargs", {})}
@@ -342,7 +370,11 @@ class Pipeline:
                             or manifest["application"].get("sha256") != dataset.sha256):
                         raise ValueError("Rubric dataset does not match its publication manifest")
                     snapshot["rubric_manifest_sha256"] = canonical_hash(manifest)
-                store.configure(snapshot)
+                if self.summary_only:
+                    if snapshot != saved_config:
+                        raise ValueError("Summary rebuild configuration or input differs from the saved IMRS run")
+                else:
+                    store.configure(snapshot)
             else:
                 dataset = read_dataset(config.input_jsonl, config.limit, application=True, verified_full=bool(full_manifest))
         except DatasetError as exc:
@@ -356,7 +388,8 @@ class Pipeline:
                        "input_cleanup": self.input_cleanup,
                        "invalid_by_category": dict(Counter(error.get("category", "unknown") for error in exc.errors)),
                        "updated_at": now()}
-            store.summary(summary)
+            if not self.summary_only:
+                store.summary(summary)
             raise
         if dataset.sha256 != snapshot["input_sha256"]:
             raise ValueError("Input changed during validation; no API requests made")
@@ -367,9 +400,15 @@ class Pipeline:
         self.input_count = dataset.input_count
         self.selected_count = len(dataset.samples)
         samples = {s.doc_name: s for s in dataset.samples}
-        self.generations = index_records(store.load("generations.jsonl"), samples)
-        self.evaluations = index_records(store.load("evaluations.jsonl"), samples)
-        self.errors = store.load("errors.jsonl")
+
+        def load_journal(name):
+            if self.summary_only:
+                return read_jsonl(store.path / name)
+            return store.load(name)
+
+        self.generations = index_records(load_journal("generations.jsonl"), samples)
+        self.evaluations = index_records(load_journal("evaluations.jsonl"), samples)
+        self.errors = load_journal("errors.jsonl")
         for record in self.errors:
             doc = record.get("doc_name")
             if doc not in samples or any(record.get(key) != value for key, value in samples[doc].identity().items()):
@@ -406,9 +445,21 @@ class Pipeline:
             for block in sample.law_blocks:
                 if block["fallback"]:
                     log.info("Law fallback doc_name=%s source=%s", sample.doc_name, block["source"])
-        if config.mode == "validate-only":
-            summary = self.summary(dataset, "validated")
-            store.summary(summary)
+        if self.summary_only or config.mode == "validate-only":
+            previous = {}
+            summary_path = store.path / "summary.json"
+            if self.summary_only and summary_path.exists():
+                try:
+                    saved_summary = strict_json(summary_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    saved_summary = None
+                if isinstance(saved_summary, dict):
+                    previous = saved_summary
+            status = previous.get("status", "summary_rebuilt" if self.summary_only else "validated")
+            summary = self.summary(dataset, status)
+            if "fatal_error" in previous:
+                summary["fatal_error"] = previous["fatal_error"]
+            self.save_summary(store, summary)
             return summary
         source = {}
         if config.mode == "judge-only":
@@ -474,7 +525,7 @@ class Pipeline:
                 counters["completed"] += 1
                 log.info("Evaluation saved doc_name=%s input_index=%d status=%s score=%s", sample.doc_name, sample.input_index, record["evaluation_status"], record["score_components"]["application_score" if rubric else "total"])
 
-            store.summary(self.summary(dataset, "running"))
+            self.save_summary(store, self.summary(dataset, "running"))
             saved_generations, saved_evaluations = set(self.generations), set(self.evaluations)
             blocked = 0
             review_count = sum(row["needs_review"] for row in self.evaluations.values())
@@ -513,23 +564,20 @@ class Pipeline:
                     await bounded_map(batch, config.generator_concurrency, generate, generation_finished)
                     await bounded_map(batch, config.judge_concurrency, evaluate, evaluation_finished)
                     interim = self.summary(dataset, "running")
-                    store.summary(interim)
+                    self.save_summary(store, interim)
                     log.info("Batch done selected=%d completed=%d failed=%d review=%d", len(samples), interim["counts"]["completed"], interim["counts"]["failed"], interim["counts"]["needs_review"])
             summary = self.summary(dataset, "completed")
             if summary["counts"]["failed"]:
                 summary["status"] = "completed_with_errors"
             elif summary["counts"]["needs_review"]:
                 summary["status"] = "completed_with_review"
-            store.summary(summary)
+            self.save_summary(store, summary)
             log.info("Run finished status=%s counts=%s", summary["status"], summary["counts"])
-            if self.imrs:
-                log.info("IMRS scope=%s complete=%s application_score=%s", summary["score_scope"],
-                         summary["score_complete"], summary["application_score"])
             return summary
         except BaseException as exc:
             summary = self.summary(dataset, "interrupted" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)) else "failed")
             summary["fatal_error"] = {"error_type": type(exc).__name__, "error": str(exc)}
-            store.summary(summary)
+            self.save_summary(store, summary)
             raise
         finally:
             for client in clients:

@@ -1,4 +1,4 @@
-"""Restore a rubric generation or evaluation run from its saved settings."""
+"""Resume a rubric run or rebuild the summary of an IMRS evaluation."""
 from __future__ import annotations
 
 import argparse
@@ -7,17 +7,21 @@ import re
 import sys
 from pathlib import Path
 
+from legal_application.cli import main as run_cli
 from legal_application.config import rooted
 from legal_application.data import strict_json
 from legal_application.rubric_builder import RUBRIC_RUN_ARTIFACT_VERSION
 from legal_application.rubrics import RUBRIC_PROTOCOL
+from legal_application.scoring import IMRS_METRIC
 from resume_statistic import DEFAULT_PROJECT_ROOT, snapshot_environment
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id", help="Existing run ID in OUTPUT_DIR")
-    parser.add_argument("--retry-into", metavar="NEW_RUN_ID", help="Import completed rubrics into a new run using updated code")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--retry-into", metavar="NEW_RUN_ID", help="Import completed rubrics into a new run using updated code")
+    action.add_argument("--summary-only", action="store_true", help="Rebuild summary.json of an IMRS run without model calls")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_id):
@@ -34,6 +38,8 @@ def main() -> int:
         evaluation = snapshot.get("evaluation_profile") == "rubric" and snapshot.get("mode") in {"full", "judge-only", "validate-only"}
         if not (build or evaluation):
             raise ValueError("Expected an existing rubric generation or rubric evaluation run")
+        if args.summary_only and (not evaluation or snapshot.get("evaluation_metric") != IMRS_METRIC):
+            raise ValueError("--summary-only requires an existing rubric v4 IMRS evaluation run")
         if build and (snapshot.get("rubric_protocol") != RUBRIC_PROTOCOL
                       or snapshot.get("artifact_version") != RUBRIC_RUN_ARTIFACT_VERSION):
             raise ValueError("This generation run uses an older format or workflow. Start generate_rubrics.sh with a new RUN_ID.")
@@ -51,6 +57,9 @@ def main() -> int:
             for key, name in [("FINAL_APPLICATION_JSONL", "application.jsonl"), ("FINAL_ISSUE_SPOTTING_JSONL", "issue_spotting.jsonl")]:
                 environment[key] = os.environ.get(key) or str(destination / name)
         os.chdir(root)
+        if args.summary_only:
+            os.environ.update(environment)
+            return run_cli(summary_only=True)
         os.execvpe(sys.executable, [sys.executable, "-m", "legal_application"], environment)
     except (ValueError, OSError) as exc:
         print(f"Resume aborted: {exc}", file=sys.stderr)

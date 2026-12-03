@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from unicodedata import normalize
 
 import httpx
@@ -158,7 +162,8 @@ def test_imrs_three_level_macro_full_judge_payload_and_retry(config_factory):
         else:
             interim = json.loads((config.run_dir / "summary.json").read_text())
             assert interim["counts"]["pending"] == 1
-            assert interim["application_score"] is None and not interim["score_complete"]
+            assert interim["application_score"] == 0.625 and not interim["score_complete"]
+            assert interim["score_denominator"] == 1 and interim["score_coverage"] == 0.5
         calls.append(doc)
         return response(labels)
 
@@ -169,6 +174,7 @@ def test_imrs_three_level_macro_full_judge_payload_and_retry(config_factory):
     assert result["application_score_10"] == 3.125
     assert result["evaluation_metric"] == IMRS_METRIC and result["score_scope"] == "full_dataset"
     assert result["score_complete"] and result["counts"]["scored"] == 2
+    assert result["score_denominator"] == 2 and result["score_coverage"] == 1
     assert result["by_category"]["Civil"]["application_score"] == result["application_score"]
     assert "outcome_accuracy" not in json.dumps(result)
     first, second = read_jsonl(config.run_dir / "evaluations.jsonl")
@@ -177,7 +183,7 @@ def test_imrs_three_level_macro_full_judge_payload_and_retry(config_factory):
     assert first["metadata"]["label_attempts"] == 2
 
 
-def test_imrs_failed_judge_blocks_benchmark_until_successful_resume(config_factory):
+def test_imrs_failed_judge_lowers_coverage_until_successful_resume(config_factory):
     cases = [audited_case("first"), audited_case("second")]
     config = config_factory(cases, evaluation_profile="rubric", batch_size=1, judge_json_retries=0)
     calls = []
@@ -193,8 +199,9 @@ def test_imrs_failed_judge_blocks_benchmark_until_successful_resume(config_facto
 
     incomplete = asyncio.run(pipeline(config, lambda _: response(ANSWER), judge).run())
     assert incomplete["status"] == "completed_with_errors"
-    assert incomplete["application_score"] is None and not incomplete["score_complete"]
-    assert incomplete["by_category"]["Civil"]["application_score"] is None
+    assert incomplete["application_score"] == 1 and not incomplete["score_complete"]
+    assert incomplete["by_category"]["Civil"]["application_score"] == 1
+    assert incomplete["score_denominator"] == 1 and incomplete["score_coverage"] == 0.5
     assert incomplete["counts"]["scored"] == incomplete["counts"]["failed"] == 1
     error, = read_jsonl(config.run_dir / "errors.jsonl")
     assert error["stage"] == "evaluation"
@@ -204,6 +211,95 @@ def test_imrs_failed_judge_blocks_benchmark_until_successful_resume(config_facto
     assert calls == ["first", "second", "second"]
     assert completed["status"] == "completed" and completed["score_complete"]
     assert completed["application_score"] == 1 and completed["counts"]["skipped"] == 1
+
+
+@pytest.mark.parametrize("statuses, expected", [
+    (("scored", "scored", "scored", "scored"), 0.625),
+    (("scored", "review", "scored", "scored"), 0.5),
+    (("scored", "review", "unscorable", "failed"), 0),
+    (("review", "unscorable", "failed", "failed"), None),
+])
+def test_imrs_averages_only_complete_cases_overall_and_by_category(config_factory, statuses, expected):
+    scores = (0, 2, 2, 1)
+    cases = {}
+    for index, status in enumerate(statuses):
+        raw = audited_case(str(index), (1, 0) if status == "unscorable" else (1, 1))
+        raw["category"] = "Civil" if index < 2 else "Criminal"
+        cases[raw["doc_name"]] = raw
+    config = config_factory(list(cases.values()), evaluation_profile="rubric", api_max_retries=0)
+
+    def judge(request):
+        payload = json.loads(json.loads(request.content)["messages"][1]["content"])
+        doc = payload["doc_name"]
+        index = int(doc)
+        if statuses[index] == "failed":
+            return httpx.Response(503)
+        labels = rubric_labels(cases[doc], [[scores[index]], [scores[index]]])
+        if statuses[index] == "review":
+            labels["issues_evaluation"][1].update(evaluation_status="needs_review", criterion_scores=[],
+                                                  review_reason="Tham chiếu chưa đủ dữ liệu.")
+            labels.update(needs_review=True, evaluation_status="needs_review")
+        return response(labels)
+
+    result = asyncio.run(pipeline(config, lambda _: response(ANSWER), judge).run())
+    scored = statuses.count("scored")
+    assert result["application_score"] == expected
+    assert result["application_score_10"] == (10 * expected if expected is not None else None)
+    assert result["score_denominator"] == result["counts"]["scored"] == scored
+    assert result["score_coverage"] == scored / 4
+    assert result["score_complete"] is (scored == 4)
+    assert result["counts"]["failed"] == statuses.count("failed")
+    assert result["counts"]["needs_review"] == statuses.count("review") + statuses.count("unscorable")
+    assert json.loads((config.run_dir / "summary.json").read_text()) == result
+    for category, indices in [("Civil", (0, 1)), ("Criminal", (2, 3))]:
+        metrics = result["by_category"][category]
+        valid = [scores[i] / 2 for i in indices if statuses[i] == "scored"]
+        assert metrics["application_score"] == (sum(valid) / len(valid) if valid else None)
+        assert metrics["score_denominator"] == len(valid)
+        assert metrics["score_coverage"] == len(valid) / 2
+        assert metrics["score_complete"] is (len(valid) == 2)
+
+
+def test_rebuild_imrs_summary_cli_uses_saved_journals_after_code_change(config_factory):
+    cases = [audited_case("valid"), audited_case("failed")]
+    config = config_factory(cases, evaluation_profile="rubric", api_max_retries=0)
+
+    def judge(request):
+        payload = json.loads(json.loads(request.content)["messages"][1]["content"])
+        if payload["doc_name"] == "failed":
+            return httpx.Response(503)
+        return response(rubric_labels(cases[0], [[1]]))
+
+    asyncio.run(pipeline(config, lambda _: response(ANSWER), judge).run())
+    path = config.run_dir / "config.json"
+    snapshot = json.loads(path.read_text())
+    snapshot["implementation_sha256"] = "earlier-code"
+    atomic_json(path, snapshot)
+    summary_path = config.run_dir / "summary.json"
+    summary_path.write_text('{"status": "interrupted", "application_score": null}', encoding="utf-8")
+    names = ("config.json", "evaluations.jsonl", "generations.jsonl", "errors.jsonl")
+    artifacts = {name: (config.run_dir / name).read_bytes() for name in names}
+
+    root = Path(__file__).resolve().parents[1]
+    command = [sys.executable, str(root / "scripts/resume_rubric_run.py"), config.run_id, "--summary-only"]
+    env = {**os.environ, "PROJECT_ROOT": str(config.project_root), "OUTPUT_DIR": str(config.output_dir),
+           "PYTHONPATH": str(root / "src")}
+    replay = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+    output = json.loads(replay.stdout)
+    rebuilt = json.loads(summary_path.read_text())
+    assert output["status"] == "interrupted"
+    assert output["application_score"] == 0.5 and output["application_score_10"] == 5
+    assert output["score_denominator"] == 1 and output["score_coverage"] == 0.5
+    assert not output["score_complete"] and output["counts"]["failed"] == 1
+    assert output["by_category"] == rebuilt["by_category"]
+    assert rebuilt["application_score"] == output["application_score"]
+    assert "scope=category/Civil application_score=0.5" in replay.stderr
+    assert "API start" not in replay.stderr
+    assert {name: (config.run_dir / name).read_bytes() for name in names} == artifacts
+
+    summary_path.unlink()
+    replay = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+    assert json.loads(replay.stdout)["application_score"] == 0.5
 
 
 def test_imrs_marks_explicit_limit_as_selection_and_rejects_old_checkpoints(config_factory):
